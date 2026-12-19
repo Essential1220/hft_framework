@@ -7,6 +7,7 @@
 
 #include "order/order_manager.h"
 #include "common/logger.h"
+#include "engine/trade_ledger.h"
 
 #include <algorithm>
 #include <charconv>
@@ -66,6 +67,7 @@ void OrderManager::init(int front_id, int session_id, int max_order_ref) {
         size_t cleared = 0;
         for (auto it = orders_.begin(); it != orders_.end();) {
             if (is_active_order(it->second)) {
+                unique_fill_volume_.erase(it->first);
                 it = orders_.erase(it);
                 ++cleared;
             } else {
@@ -76,6 +78,7 @@ void OrderManager::init(int front_id, int session_id, int max_order_ref) {
             LOG_WARN("OrderManager: reconnect cleanup active orders count=" + std::to_string(cleared));
         }
     }
+    rebuild_pending_open();
     front_id_ = front_id;
     session_id_ = session_id;
     order_ref_.store(max_order_ref);
@@ -124,6 +127,7 @@ OrderInfo OrderManager::create_order(const OrderRequest& req) {
 
     std::lock_guard<std::mutex> lock(mtx_);
     OrderRefKey key(info.order_ref);
+    unique_fill_volume_.erase(key);
     orders_[key] = info;
     apply_pending_open_delta(nullptr, &info);
     LOG_INFO("OrderManager created order: ref=" + std::string(info.order_ref) +
@@ -177,50 +181,51 @@ void OrderManager::on_order_return(const OrderInfo& order) {
     }
 }
 
-void OrderManager::on_trade_return(const TradeInfo& trade) {
+OrderManager::TradeAttribution OrderManager::apply_unique_trade(TradeInfo& trade) {
+    return apply_unique_trade_impl(trade, true);
+}
+
+void OrderManager::apply_prechecked_fill_delta(const TradeInfo& trade) {
+    auto copy = trade;
+    (void)apply_unique_trade_impl(copy, false);
+}
+
+OrderManager::TradeAttribution OrderManager::apply_unique_trade_impl(
+        TradeInfo& trade, bool require_exchange_identity) {
     std::lock_guard<std::mutex> lock(mtx_);
-
-    // Trade deduplication: CTP THOST_TERT_QUICK mode may replay already-confirmed fills
-    // 成交去重：CTP THOST_TERT_QUICK 模式可能重放已确认的成交 (成交去重)
-    if (trade.trade_id[0] != '\0') {
-        if (seen_trade_ids_.size() > 100000) {
-            seen_trade_ids_.clear();
-        }
-        TradeIdKey tid(trade.trade_id);
-        if (!seen_trade_ids_.insert(tid).second) {
-            return; // Duplicate fill, skip (重复成交，跳过)
-        }
-    }
-
+    if (trade.order_ref[0] == '\0') return TradeAttribution::Unmatched;
     OrderRefKey key(trade.order_ref);
     auto it = orders_.find(key);
-    if (it == orders_.end()) {
-        return;
+    if (it == orders_.end()) return TradeAttribution::Unmatched;
+    auto& order = it->second;
+    // A reused OrderRef must not attach a broker fill to a new local order.
+    if (require_exchange_identity && !trade.simulated) {
+        const auto sys = TradeLedger::field(trade.order_sys_id);
+        const auto expected = TradeLedger::field(order.order_sys_id);
+        if (sys.empty() || expected.empty() || sys != expected ||
+            TradeLedger::field(trade.exchange_id) != TradeLedger::field(order.exchange_id))
+            return TradeAttribution::Unmatched;
     }
+    if (trade.volume <= 0 || !str_equal(order.instrument_id, trade.instrument_id) ||
+        (require_exchange_identity && (order.direction != trade.direction ||
+                                        order.offset != trade.offset ||
+                                        (order.account_id[0] && !str_equal(order.account_id, trade.account_id)))))
+        return TradeAttribution::Conflict;
 
-    if (std::strncmp(it->second.instrument_id, trade.instrument_id, sizeof(trade.instrument_id)) != 0) {
-        LOG_ERROR("trade instrument mismatch: order_ref=" + std::string(trade.order_ref) +
-                  " order=" + it->second.instrument_id +
-                  " trade=" + std::string(trade.instrument_id));
-        return;
+    OrderInfo before = order;
+    if (order.total_volume > 0) {
+        auto& unique = unique_fill_volume_[key];
+        if (trade.volume > order.total_volume - unique) return TradeAttribution::Conflict;
+        unique += trade.volume;
+        order.traded_volume = (std::max)(order.traded_volume, unique);
     }
-
-    OrderInfo before = it->second;
-    it->second.traded_volume += trade.volume;
-    if (it->second.traded_volume > it->second.total_volume) {
-        it->second.traded_volume = it->second.total_volume;
-    }
-    // Terminal state protection: Cancelled/Error status should not be overwritten by volume-based deduction
-    // 终态保护：Cancelled/Error 状态不被成交量推算覆盖 (终态保护)
-    const OrderStatus cur = it->second.status;
-    if (cur != OrderStatus::Cancelled && cur != OrderStatus::Error) {
-        if (it->second.traded_volume >= it->second.total_volume) {
-            it->second.status = OrderStatus::AllTraded;
-        } else {
-            it->second.status = OrderStatus::PartTraded;
-        }
-    }
-    apply_pending_open_delta(&before, &it->second);
+    if (order.status != OrderStatus::Cancelled && order.status != OrderStatus::Error &&
+        order.status != OrderStatus::AllTraded && order.total_volume > 0)
+        order.status = order.traded_volume >= order.total_volume ? OrderStatus::AllTraded : OrderStatus::PartTraded;
+    apply_pending_open_delta(&before, &order);
+    if (require_exchange_identity)
+        safe_copy(trade.strategy_id, order.strategy_id, sizeof(trade.strategy_id));
+    return TradeAttribution::Matched;
 }
 
 void OrderManager::replace_active_orders(const std::vector<OrderInfo>& active_orders) {
@@ -238,7 +243,15 @@ void OrderManager::replace_active_orders(const std::vector<OrderInfo>& active_or
     for (auto order : active_orders) {
         OrderRefKey key(order.order_ref);
         auto existing_it = existing_orders.find(key);
-        if (existing_it != existing_orders.end()) {
+        const bool same_order = existing_it != existing_orders.end() &&
+            existing_it->second.front_id == order.front_id &&
+            existing_it->second.session_id == order.session_id &&
+            str_equal(existing_it->second.instrument_id, order.instrument_id) &&
+            (existing_it->second.order_sys_id[0] == '\0' ||
+             str_equal(existing_it->second.order_sys_id, order.order_sys_id));
+        if (!same_order) unique_fill_volume_.erase(key);
+        if (same_order) {
+            order.traded_volume = (std::max)(order.traded_volume, existing_it->second.traded_volume);
             if (order.strategy_id[0] == '\0' && existing_it->second.strategy_id[0] != '\0') {
                 safe_copy(order.strategy_id, existing_it->second.strategy_id, sizeof(order.strategy_id));
             }
@@ -247,6 +260,10 @@ void OrderManager::replace_active_orders(const std::vector<OrderInfo>& active_or
             }
         }
         orders_[key] = order;
+    }
+    for (auto it = unique_fill_volume_.begin(); it != unique_fill_volume_.end();) {
+        if (orders_.find(it->first) == orders_.end()) it = unique_fill_volume_.erase(it);
+        else ++it;
     }
     // Batch replacement involves deleting + inserting many active orders; rebuilding the counter wholesale is more robust.
     // 批量替换涉及多笔活动单删除+新增，统一重建计数器更稳。 (批量重建)
@@ -259,6 +276,7 @@ void OrderManager::remove_order(const std::string& order_ref) {
     auto it = orders_.find(key);
     if (it == orders_.end()) return;
     apply_pending_open_delta(&it->second, nullptr);
+    unique_fill_volume_.erase(key);
     orders_.erase(it);
 }
 
@@ -285,22 +303,6 @@ bool OrderManager::enrich_order_info(OrderInfo& order) const {
     }
     if (order.account_id[0] == '\0' && it->second.account_id[0] != '\0') {
         safe_copy(order.account_id, it->second.account_id, sizeof(order.account_id));
-    }
-    return true;
-}
-
-bool OrderManager::enrich_trade_info(TradeInfo& trade) const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    OrderRefKey key(trade.order_ref);
-    auto it = orders_.find(key);
-    if (it == orders_.end()) {
-        return false;
-    }
-    if (trade.strategy_id[0] == '\0' && it->second.strategy_id[0] != '\0') {
-        safe_copy(trade.strategy_id, it->second.strategy_id, sizeof(trade.strategy_id));
-    }
-    if (trade.account_id[0] == '\0' && it->second.account_id[0] != '\0') {
-        safe_copy(trade.account_id, it->second.account_id, sizeof(trade.account_id));
     }
     return true;
 }

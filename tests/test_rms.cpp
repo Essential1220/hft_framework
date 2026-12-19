@@ -92,7 +92,7 @@ void test_rms_no_open_blocks_open() {
     TEST_ASSERT(rm.check_order(open_req, reason));
     OrderInfo o = om.create_order(open_req);
     TradeInfo t = make_trade_return(open_req, o.order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(t);
+    om.apply_prechecked_fill_delta(t);
     pm.on_trade(t);
 
     // Switch to NoOpen (切换到 NoOpen)
@@ -126,7 +126,7 @@ void test_rms_halted_blocks_all() {
     TEST_ASSERT(rm.check_order(open_req, reason));
     OrderInfo o = om.create_order(open_req);
     TradeInfo t = make_trade_return(open_req, o.order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(t);
+    om.apply_prechecked_fill_delta(t);
     pm.on_trade(t);
 
     rm.set_risk_mode(RiskMode::Halted, "emergency");
@@ -158,7 +158,7 @@ void test_rms_reduce_only_blocks_open() {
     TEST_ASSERT(rm.check_order(open_req, reason));
     OrderInfo o = om.create_order(open_req);
     TradeInfo t = make_trade_return(open_req, o.order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(t);
+    om.apply_prechecked_fill_delta(t);
     pm.on_trade(t);
 
     // Switch to ReduceOnly (切换到 ReduceOnly)
@@ -191,7 +191,7 @@ void test_rms_liquidating_blocks_open() {
     TEST_ASSERT(rm.check_order(open_req, reason));
     OrderInfo o = om.create_order(open_req);
     TradeInfo t = make_trade_return(open_req, o.order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(t);
+    om.apply_prechecked_fill_delta(t);
     pm.on_trade(t);
 
     // Switch to Liquidating (切换到 Liquidating)

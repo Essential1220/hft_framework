@@ -59,7 +59,7 @@ public:
 
     void cancel(uint32_t id);
 
-    void on_trade(const std::string& order_ref, int filled_volume);
+    void on_trade(const TradeInfo& trade);
 
     // Called periodically (e.g. in consumer_loop) to send next TWAP slices
     // 周期性调用（如 consumer_loop 中）发送下一片 TWAP (定时驱动)

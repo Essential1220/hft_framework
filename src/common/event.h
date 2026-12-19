@@ -23,6 +23,7 @@ enum class EventType : uint8_t {
 
 struct Event {
     EventType type;
+    bool trade_arrived_with_baseline = false;
     union {
         TickData tick;
         OrderInfo order;

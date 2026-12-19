@@ -7,11 +7,42 @@
 
 #include "position/position_manager.h"
 #include "common/logger.h"
+#include <limits>
 
 namespace hft {
 
 void PositionManager::on_trade(const TradeInfo& trade) {
+    (void)apply_trade(trade, false);
+}
+
+bool PositionManager::apply_checked_trade(const TradeInfo& trade) {
+    return apply_trade(trade, true);
+}
+
+bool PositionManager::apply_trade(const TradeInfo& trade, bool checked) {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (checked) {
+        const Direction pos_dir = trade.offset == Offset::Open ? trade.direction :
+            trade.direction == Direction::Buy ? Direction::Sell : Direction::Buy;
+        const auto it = positions_.find(InstrumentKey(trade.instrument_id, pos_dir));
+        bool valid = trade.volume > 0;
+        if (it != positions_.end()) {
+            const auto& p = it->second;
+            valid = valid && p.today >= 0 && p.yesterday >= 0 &&
+                    static_cast<int64_t>(p.today) + p.yesterday == p.total;
+            if (trade.offset == Offset::Open)
+                valid = valid && p.total <= (std::numeric_limits<int>::max)() - trade.volume;
+            else
+                valid = valid && trade.volume <= (trade.offset == Offset::CloseToday ? p.today :
+                    trade.offset == Offset::CloseYesterday ? p.yesterday : p.total);
+        } else {
+            valid = valid && trade.offset == Offset::Open;
+        }
+        if (!valid) {
+            reconciliation_needed_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+    }
 
     if (trade.offset == Offset::Open) {
         // Open: increase position in trade direction (开仓：按成交方向增加持仓)
@@ -70,6 +101,7 @@ void PositionManager::on_trade(const TradeInfo& trade) {
         }
     }
     // Hot path: no LOG here to avoid string allocation per trade (热路径：不做日志记录，避免每次成交堆分配字符串)
+    return true;
 }
 
 PositionInfo PositionManager::get_position(const char* instrument, Direction dir) const {

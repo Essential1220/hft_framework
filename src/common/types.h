@@ -296,6 +296,10 @@ struct TradeInfo {
     double price = 0.0;
     int volume = 0;
     char trade_time[12]{};
+    // Origin metadata for fill identity and exchange-order attribution.
+    char trading_day[9]{};
+    char order_sys_id[32]{};
+    bool simulated = false;
 };
 
 struct PositionInfo {

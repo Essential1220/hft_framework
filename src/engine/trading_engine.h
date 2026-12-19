@@ -59,6 +59,11 @@ struct AccountMonitorSnapshot {
     bool trade_gateway_logged_in = false;
     bool snapshot_ready = false;
     bool reconnect_sync_pending = false;
+    bool trade_reconciliation_required = false;
+    bool trade_attribution_unresolved = false;
+    uint64_t duplicate_fills = 0;
+    uint64_t quarantined_fills = 0;
+    uint64_t unattributed_fills = 0;
     std::string trade_state;
     std::string last_reject_reason;
     std::string last_reject_message;
@@ -297,7 +302,8 @@ private:
     void process_tick(const TickData& tick);
     void auto_pause_on_error(const std::string& strategy_id);
     void process_order(const OrderInfo& order);
-    void process_trade(const TradeInfo& trade);
+    void process_trade(const TradeInfo& trade, bool arrived_with_baseline);
+    void retain_uncertain_trade(AccountContext& ctx, const TradeInfo& trade, const char* reason);
     void process_account(const AccountInfo& account);
     void snapshot_pnl_curve();
     void process_position(const PositionInfo& pos);

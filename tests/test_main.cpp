@@ -118,7 +118,12 @@ void test_order_trade_return();
 void test_order_traded_volume_monotonic();
 void test_order_active_filter();
 void test_order_pending_volume();
-void test_order_trade_dedup();
+void test_order_cumulative_and_fill_not_additive();
+void test_trade_idempotency_engine_fanout();
+void test_trade_idempotency_ledger_identity_and_capacity();
+void test_trade_idempotency_unmatched_close_and_reconnect_fence();
+void test_trade_idempotency_checked_close_buckets();
+void test_trade_idempotency_growth_preserves_tickets();
 void test_order_terminal_state_protection();
 
 // PositionManager
@@ -315,7 +320,12 @@ int main() {
     RUN_TEST(test_order_traded_volume_monotonic);
     RUN_TEST(test_order_active_filter);
     RUN_TEST(test_order_pending_volume);
-    RUN_TEST(test_order_trade_dedup);
+    RUN_TEST(test_order_cumulative_and_fill_not_additive);
+    RUN_TEST(test_trade_idempotency_engine_fanout);
+    RUN_TEST(test_trade_idempotency_ledger_identity_and_capacity);
+    RUN_TEST(test_trade_idempotency_unmatched_close_and_reconnect_fence);
+    RUN_TEST(test_trade_idempotency_checked_close_buckets);
+    RUN_TEST(test_trade_idempotency_growth_preserves_tickets);
     RUN_TEST(test_order_terminal_state_protection);
 
     // ---- PositionManager ----

@@ -152,7 +152,7 @@ void test_stress_tick_latency() {
     TEST_ASSERT(p.p99_us < 100.0);  // p99 < 100us
 }
 
-// QPC-precision test: OrderManager hot path on_order_return + on_trade_return (QPC 精度: OrderManager 热路径)
+// QPC-precision test: OrderManager hot path on_order_return + apply_prechecked_fill_delta (QPC 精度: OrderManager 热路径)
 void test_stress_order_hotpath() {
     OrderManager mgr;
     mgr.init(1, 100, 1);
@@ -188,7 +188,7 @@ void test_stress_order_hotpath() {
     auto p = stats.compute();
     TEST_ASSERT(p.p99_us < 50.0);  // p99 < 50us
 
-    // Measure on_trade_return latency
+    // Measure apply_prechecked_fill_delta latency
     stats.reset();
     for (int i = 0; i < N; ++i) {
         TradeInfo trade{};
@@ -198,12 +198,12 @@ void test_stress_order_hotpath() {
 
         QPCTimer timer;
         timer.start();
-        mgr.on_trade_return(trade);
+        mgr.apply_prechecked_fill_delta(trade);
         timer.stop();
         stats.record_elapsed(timer);
     }
 
-    stats.print("on_trade_return");
+    stats.print("apply_prechecked_fill_delta");
     p = stats.compute();
     TEST_ASSERT(p.p99_us < 50.0);  // p99 < 50us
 }

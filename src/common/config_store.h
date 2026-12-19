@@ -133,7 +133,7 @@ private:
     };
     struct InsertTradeTask {
         std::string trade_id, order_ref, account_id, strategy_id;
-        std::string instrument_id, exchange_id, direction, offset_flag, trade_time;
+        std::string instrument_id, exchange_id, direction, offset_flag, trade_time, trading_day;
         double price = 0;
         int volume = 0;
     };

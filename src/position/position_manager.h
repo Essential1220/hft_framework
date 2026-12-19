@@ -19,6 +19,7 @@ namespace hft {
 class PositionManager {
 public:
     void on_trade(const TradeInfo& trade);
+    [[nodiscard]] bool apply_checked_trade(const TradeInfo& trade);
     PositionInfo get_position(const char* instrument, Direction dir) const;
     int get_net_position(const char* instrument) const;
     void update_position(const char* instrument, Direction dir, const PositionInfo& pos);
@@ -35,6 +36,7 @@ public:
     void clear_reconciliation_flag() { reconciliation_needed_.store(false, std::memory_order_relaxed); }
 
 private:
+    bool apply_trade(const TradeInfo& trade, bool checked);
     using Map = std::unordered_map<InstrumentKey, PositionInfo, InstrumentKeyHash>;
     mutable std::mutex mtx_;                   // Mutex protecting the position map (保护持仓映射表的互斥锁)
     Map positions_;                            // Position map keyed by instrument+direction (按合约+方向索引的持仓表)

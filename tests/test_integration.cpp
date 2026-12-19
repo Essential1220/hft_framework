@@ -120,7 +120,7 @@ void test_integration_order_lifecycle() {
 
     // Step 3: Simulate broker return - partial fill (模拟柜台回报 - 部分成交)
     TradeInfo trade1 = make_trade_return(req, order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(trade1);
+    om.apply_prechecked_fill_delta(trade1);
     pm.on_trade(trade1);
 
     // Verify position: 1 lot long (验证持仓: 1手多头)
@@ -130,7 +130,7 @@ void test_integration_order_lifecycle() {
 
     // Step 4: Simulate broker return - full fill (模拟柜台回报 - 全部成交)
     TradeInfo trade2 = make_trade_return(req, order_ref, "T002", 3501.0, 1);
-    om.on_trade_return(trade2);
+    om.apply_prechecked_fill_delta(trade2);
     pm.on_trade(trade2);
 
     // Verify position: 2 lots long, weighted avg price (验证持仓: 2手多头, 均价加权)
@@ -202,7 +202,7 @@ void test_integration_close_lifecycle() {
     OrderInfo open_order = om.create_order(open_req);
 
     TradeInfo open_trade = make_trade_return(open_req, open_order.order_ref, "T001", 3500.0, 3);
-    om.on_trade_return(open_trade);
+    om.apply_prechecked_fill_delta(open_trade);
     pm.on_trade(open_trade);
 
     PositionInfo pos = pm.get_position("rb2510", Direction::Buy);
@@ -214,7 +214,7 @@ void test_integration_close_lifecycle() {
     OrderInfo close_order = om.create_order(close_req);
 
     TradeInfo close_trade = make_trade_return(close_req, close_order.order_ref, "T002", 3510.0, 2);
-    om.on_trade_return(close_trade);
+    om.apply_prechecked_fill_delta(close_trade);
     pm.on_trade(close_trade);
 
     // Verify position: 1 lot long (验证持仓: 1手多头)
@@ -279,7 +279,7 @@ void test_integration_net_position_projection() {
     TEST_ASSERT(rm.check_order(req1, reject_reason));
     OrderInfo o1 = om.create_order(req1);
     TradeInfo t1 = make_trade_return(req1, o1.order_ref, "T001", 3500.0, 2);
-    om.on_trade_return(t1);
+    om.apply_prechecked_fill_delta(t1);
     pm.on_trade(t1);
 
     // Open another 2 => projection 4 > max 3 => rejected (再开 2 手, 投影 4 > max 3, 拒绝)
@@ -343,7 +343,7 @@ void test_integration_insufficient_closeable() {
     TEST_ASSERT(rm.check_order(open_req, reject_reason));
     OrderInfo o = om.create_order(open_req);
     TradeInfo t = make_trade_return(open_req, o.order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(t);
+    om.apply_prechecked_fill_delta(t);
     pm.on_trade(t);
 
     // Try to close 3 lots => insufficient closeable volume (尝试平 3 手, 可平量不足)
@@ -382,7 +382,7 @@ void test_integration_daily_loss_limit() {
     TEST_ASSERT(rm.check_order(open_req, reject_reason));
     OrderInfo o = om.create_order(open_req);
     TradeInfo t = make_trade_return(open_req, o.order_ref, "T001", 3500.0, 1);
-    om.on_trade_return(t);
+    om.apply_prechecked_fill_delta(t);
     pm.on_trade(t);
 
     // Simulate loss of 2000 (exceeds 1000 limit) — 模拟亏损 2000 (超过 1000 限制)
@@ -491,7 +491,7 @@ void test_integration_full_pipeline_with_gateway() {
     om.on_order_return(order_ret);
 
     TradeInfo trade = make_trade_return(req, order_ref, "T001", 3500.0, 3);
-    om.on_trade_return(trade);
+    om.apply_prechecked_fill_delta(trade);
     pm.on_trade(trade);
 
     // Step 6: Verify final state (验证最终状态)

@@ -75,13 +75,16 @@ void AlgoOrderManager::cancel(uint32_t id) {
     }
 }
 
-void AlgoOrderManager::on_trade(const std::string& order_ref, int filled_volume) {
+void AlgoOrderManager::on_trade(const TradeInfo& trade) {
     std::lock_guard<std::mutex> lock(mtx_);
     for (auto& order : orders_) {
-        if (order.status != AlgoOrderStatus::Active) continue;
+        if (order.status != AlgoOrderStatus::Active ||
+            !str_equal(order.account_id, trade.account_id) ||
+            !str_equal(order.instrument_id, trade.instrument_id) ||
+            order.direction != trade.direction || order.offset != trade.offset) continue;
         for (const auto& ref : order.child_order_refs) {
-            if (ref == order_ref) {
-                order.filled_volume += filled_volume;
+            if (ref == trade.order_ref) {
+                order.filled_volume += trade.volume;
                 if (order.filled_volume >= order.total_volume) {
                     order.status = AlgoOrderStatus::Completed;
                 }

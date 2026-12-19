@@ -13,6 +13,7 @@
 #include "common/types.h"
 #include "order/conditional_order_manager.h"
 #include "order/order_manager.h"
+#include "engine/trade_ledger.h"
 #include "position/position_manager.h"
 #include "risk/risk_manager.h"
 
@@ -98,6 +99,8 @@ HFT_BENCH(order_manager_on_order_return) {
 // ---- 3. OrderManager::on_trade_return (成交回报) ----
 HFT_BENCH(order_manager_on_trade_return) {
     OrderManager mgr;
+    TradeLedger ledger;
+    ledger.prepare();
     mgr.init(1, 100, 1);
     std::vector<OrderInfo> orders;
     orders.reserve(100);
@@ -113,6 +116,8 @@ HFT_BENCH(order_manager_on_trade_return) {
     QPCLatencyStats stats(cfg.samples);
     for (size_t i = 0; i < cfg.samples; ++i) {
         TradeInfo trade{};
+        safe_copy(trade.exchange_id, "SHFE", sizeof(trade.exchange_id));
+        safe_copy(trade.trading_day, "20261221", sizeof(trade.trading_day));
         safe_copy(trade.instrument_id, "rb2510", sizeof(trade.instrument_id));
         safe_copy(trade.order_ref, orders[i % 100].order_ref, sizeof(trade.order_ref));
         // Use unique trade_id to avoid dedup removing 99% of samples (trade_id 用唯一值, 避免去重去掉 99% 样本)
@@ -122,7 +127,11 @@ HFT_BENCH(order_manager_on_trade_return) {
 
         QPCTimer t;
         t.start();
-        mgr.on_trade_return(trade);
+        const auto ticket = ledger.reserve_fill(trade);
+        if (ticket.result == TradeLedger::Result::New) {
+            mgr.apply_prechecked_fill_delta(trade);
+            ledger.mark_applied(ticket);
+        }
         t.stop();
         stats.record_elapsed(t);
     }

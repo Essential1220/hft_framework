@@ -6,6 +6,7 @@
 // ============================================
 
 #include "engine/trading_engine.h"
+#include <optional>
 
 #include "common/branch_hints.h"
 #include "common/logger.h"
@@ -387,7 +388,7 @@ AccountTradeState get_account_trade_state_impl(const AccountContext* ctx, bool e
     if (!ctx->trade_gateway) {
         return AccountTradeState::Booting;
     }
-    if (ctx->reconnect_sync_pending) {
+    if (ctx->reconnect_sync_pending || ctx->trade_reconciliation_required.load(std::memory_order_acquire)) {
         return AccountTradeState::ReconnectSync;
     }
     if (!ctx->trade_gateway->is_logged_in()) {
@@ -598,6 +599,9 @@ bool TradingEngine::start() {
 
         LOG_INFO("引擎启动前配置已重新加载");
     }
+
+    // Prefault the bounded fill ledger before the hot consumer starts.
+    for (auto* ctx : account_mgr_.all_accounts()) ctx->trade_ledger.prepare();
 
     start_time_ = std::chrono::steady_clock::now();
     running_ = true;
@@ -1186,7 +1190,7 @@ void TradingEngine::on_order(const OrderInfo& order) {
     Event evt{};
     evt.type = EventType::Order;
     evt.order = order;
-    if (!ctx->trade_queue.push(evt)) {
+    if (!ctx->push_trade_event(evt)) {
         const size_t drops = ctx->trade_queue.drop_count();
         const std::string message = "严重：交易队列已满，丢弃委托回报 ref=" + std::string(order.order_ref) +
             " instrument=" + std::string(order.instrument_id) +
@@ -1202,24 +1206,36 @@ void TradingEngine::on_order(const OrderInfo& order) {
 
 // Receive trade returns and enqueue them for the matching account.
 void TradingEngine::on_trade(const TradeInfo& trade) {
-    AccountContext* ctx = resolve_account(trade.account_id);
+    const auto account = TradeLedger::field(trade.account_id);
+    const bool implicit_paper = trade.simulated && trade.account_id[0] == '\0' &&
+                                account_mgr_.account_count() == 1;
+    AccountContext* ctx = implicit_paper ? account_mgr_.default_account() :
+        account.empty() ? nullptr : account_mgr_.find_account(std::string(account));
     if (!ctx) {
-        LOG_WARN("收到未知账户的成交回报: " + std::string(trade.account_id));
+        // No guessed account: block opens until attribution is checked.
+        for (auto* acct : account_mgr_.all_accounts())
+            acct->trade_attribution_unresolved.store(true, std::memory_order_release);
+        record_alert("成交回报账户未知，已禁开仓，请核对原始柜台回报: id=" +
+                     std::string(TradeLedger::field(trade.trade_id)));
         return;
     }
     Event evt{};
     evt.type = EventType::Trade;
     evt.trade = trade;
-    if (!ctx->trade_queue.push(evt)) {
+    safe_copy(evt.trade.account_id, ctx->account_id.c_str(), sizeof(evt.trade.account_id));
+    evt.trade_arrived_with_baseline = trading_ready_.load(std::memory_order_acquire) &&
+        ctx->trade_baseline_ready.load(std::memory_order_acquire);
+    if (!ctx->push_trade_event(evt)) {
         const size_t drops = ctx->trade_queue.drop_count();
-        const std::string message = "严重：交易队列已满，丢弃成交回报 trade_id=" + std::string(trade.trade_id) +
-            " instrument=" + std::string(trade.instrument_id) +
-            " acct=" + std::string(trade.account_id) +
+        const std::string message = "严重：交易队列已满，丢弃成交回报 trade_id=" + std::string(TradeLedger::field(trade.trade_id)) +
+            " instrument=" + std::string(TradeLedger::field(trade.instrument_id)) +
+            " acct=" + ctx->account_id +
             " drop_count=" + std::to_string(drops) +
             " queue_size=" + std::to_string(ctx->trade_queue.size());
         if (drops <= 1 || drops % 1000 == 0) {
             LOG_ERROR(message + " - 持仓或委托状态可能不一致");
         }
+        ctx->trade_reconciliation_required.store(true, std::memory_order_release);
         handle_trade_queue_overflow(ctx, message);
     }
 }
@@ -1234,7 +1250,7 @@ void TradingEngine::on_account(const AccountInfo& account) {
     Event evt{};
     evt.type = EventType::Account;
     evt.account = account;
-    if (!ctx->trade_queue.push(evt)) {
+    if (!ctx->push_trade_event(evt)) {
         const std::string message = "严重：交易队列已满，丢弃资金快照 acct=" + std::string(account.account_id);
         LOG_ERROR(message);
         handle_trade_queue_overflow(ctx, message);
@@ -1251,7 +1267,7 @@ void TradingEngine::on_position(const PositionInfo& pos) {
     Event evt{};
     evt.type = EventType::Position;
     evt.position = pos;
-    if (!ctx->trade_queue.push(evt)) {
+    if (!ctx->push_trade_event(evt)) {
         const std::string message = "严重：交易队列已满，丢弃持仓快照 acct=" + std::string(pos.account_id) +
             " instrument=" + std::string(pos.instrument_id);
         LOG_ERROR(message);
@@ -1269,7 +1285,7 @@ void TradingEngine::on_cancel_rejected(const std::string& account_id, const std:
     safe_copy(evt.cancel_reject.account_id, account_id.c_str(), sizeof(evt.cancel_reject.account_id));
     safe_copy(evt.cancel_reject.order_ref, order_ref.c_str(), sizeof(evt.cancel_reject.order_ref));
     safe_copy(evt.cancel_reject.reason, reason.c_str(), sizeof(evt.cancel_reject.reason));
-    if (!ctx->trade_queue.push(evt)) {
+    if (!ctx->push_trade_event(evt)) {
         LOG_WARN("trade queue full, cancel_rejected inline ref=" + order_ref);
         close_mgr_.on_cancel_rejected(account_id.c_str(), order_ref.c_str(), reason.c_str());
     }
@@ -1280,6 +1296,11 @@ void TradingEngine::on_gateway_error(const std::string& account_id, OrderRejectR
     AccountContext* ctx = account_mgr_.find_account(account_id);
     if (!ctx) {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> projection(ctx->trade_projection_mtx);
+        if (ctx->trade_baseline_ready.exchange(false, std::memory_order_acq_rel))
+            ctx->trade_reconciliation_required.store(true, std::memory_order_release);
     }
     update_account_reject_state(ctx, reason, message);
     set_account_trade_state(ctx, AccountTradeState::GatewayDown);
@@ -1450,7 +1471,7 @@ while (running_) {
                 got_event = true;
                 switch (evt.type) {
                     case EventType::Order: process_order(evt.order); break;
-                    case EventType::Trade: process_trade(evt.trade); break;
+                    case EventType::Trade: process_trade(evt.trade, evt.trade_arrived_with_baseline); break;
                     case EventType::Account: process_account(evt.account); break;
                     case EventType::Position: process_position(evt.position); break;
                     case EventType::CancelRejected:
@@ -1780,34 +1801,104 @@ void TradingEngine::process_order(const OrderInfo& order) {
 
 }
 
-void TradingEngine::process_trade(const TradeInfo& trade) {
+void TradingEngine::retain_uncertain_trade(AccountContext& ctx, const TradeInfo& trade,
+                                          const char* reason) {
+    ctx.trade_reconciliation_required.store(true, std::memory_order_release);
+    const auto n = ++ctx.quarantined_fills;
+    constexpr size_t kMaxRetained = 4096;
+    if (ctx.pending_trade_reconciliation.size() < kMaxRetained)
+        ctx.pending_trade_reconciliation.push_back(trade);
+    if (n == 1 || n == kMaxRetained + 1 || n % 1024 == 0) {
+        const std::string msg = "成交待人工对账 account=" + ctx.account_id +
+            " trade=" + std::string(TradeLedger::field(trade.trade_id)) +
+            " reason=" + reason + " pending=" + std::to_string(n) +
+            (n > kMaxRetained ? "（内存留存已满，请从柜台重取完整成交）" : "");
+        record_alert(msg);
+    }
+}
+
+void TradingEngine::process_trade(const TradeInfo& trade, bool arrived_with_baseline) {
     const long long process_start_us = steady_us_now();
     TradeInfo routed_trade = trade;
-
     AccountContext* ctx = resolve_account(routed_trade.account_id);
-    if (!ctx) {
-        LOG_INFO("runtime message");
+    if (!ctx) return;
+    bool matched = false;
+    try {
+        // Gateway position snapshots are currently applied directly. Order the
+        // core projection against snapshots without holding a lock across observers.
+        std::lock_guard<std::mutex> projection(ctx->trade_projection_mtx);
+        const bool can_apply = arrived_with_baseline &&
+            ctx->trade_baseline_ready.load(std::memory_order_acquire) &&
+            !ctx->trade_reconciliation_required.load(std::memory_order_acquire);
+        const auto ticket = can_apply
+            ? std::optional<TradeLedger::Ticket>(ctx->trade_ledger.reserve_fill(routed_trade))
+            : std::nullopt;
+        const auto decision = ticket ? ticket->result : ctx->trade_ledger.classify(routed_trade);
+        if (decision == TradeLedger::Result::Duplicate) {
+            ++ctx->duplicate_fills;
+            return;
+        }
+        if (decision != TradeLedger::Result::New || !can_apply) {
+            const char* reason = "position baseline not established/reconciliation required";
+            if (decision == TradeLedger::Result::Invalid) reason = "invalid or incomplete fill identity/payload";
+            if (decision == TradeLedger::Result::Conflict) reason = "same identity with conflicting fill payload";
+            if (decision == TradeLedger::Result::Uncertain) reason = "an earlier projection did not finish";
+            if (decision == TradeLedger::Result::Full) reason = "fill ledger capacity exhausted";
+            retain_uncertain_trade(*ctx, routed_trade, reason);
+            return;
+        }
+
+        TradeLedger::normalize(routed_trade);
+        const auto attribution = ctx->order_mgr.apply_unique_trade(routed_trade);
+        if (attribution == OrderManager::TradeAttribution::Conflict) {
+            retain_uncertain_trade(*ctx, routed_trade, "confirmed order conflicts with fill");
+            return;
+        }
+        if (!ctx->position_mgr.apply_checked_trade(routed_trade)) {
+            retain_uncertain_trade(*ctx, routed_trade, "position delta conflicts with baseline");
+            return;
+        }
+        matched = attribution == OrderManager::TradeAttribution::Matched;
+        ctx->trade_ledger.mark_applied(*ticket);
+        if (!matched) {
+            routed_trade.strategy_id[0] = '\0';
+            ctx->trade_attribution_unresolved.store(true, std::memory_order_release);
+            const auto n = ++ctx->unattributed_fills;
+            if (n == 1 || n % 1024 == 0)
+                record_alert("已记仓的成交未匹配本地委托，禁开新仓并等待归属对账: account=" +
+                             ctx->account_id + " trade=" + routed_trade.trade_id);
+        }
+    } catch (const std::exception& e) {
+        ctx->trade_reconciliation_required.store(true, std::memory_order_release);
+        retain_uncertain_trade(*ctx, routed_trade, e.what());
         return;
     }
-
-    ctx->order_mgr.on_trade_return(routed_trade);
-    ctx->order_mgr.enrich_trade_info(routed_trade);
-    ctx->position_mgr.on_trade(routed_trade);
-    close_mgr_.on_trade(routed_trade);
-    algo_order_mgr_.on_trade(std::string(routed_trade.order_ref), routed_trade.volume);
+    // Core fill is applied before observers. Do not replay it because an observer fails.
+    const auto observe = [&](auto&& fn, const char* name) {
+        try { fn(); }
+        catch (const std::exception& e) {
+            record_alert(std::string("成交观察者失败 ") + name + ": " + e.what());
+        } catch (...) {
+            record_alert(std::string("成交观察者失败 ") + name);
+        }
+    };
+    if (matched) {
+        observe([&] { close_mgr_.on_trade(routed_trade); }, "close task");
+        observe([&] { algo_order_mgr_.on_trade(routed_trade); }, "algo task");
+    }
     if (store_ && !production_hft_mode_) {
-        store_->async_insert_trade(routed_trade);
+        observe([&] { store_->async_insert_trade(routed_trade); }, "SQLite history");
     }
     {
         const std::string strategy_id = routed_trade.strategy_id[0] == '\0' ? "manual" : routed_trade.strategy_id;
         strategy_ctrl_.record_trade(strategy_id);
     }
-    if (routed_trade.offset == Offset::Open) {
+    if (matched && routed_trade.offset == Offset::Open) {
         const std::string strategy_id = routed_trade.strategy_id[0] == '\0' ? "manual" : routed_trade.strategy_id;
         const std::string trade_time = routed_trade.trade_time[0] ? routed_trade.trade_time : "";
         strategy_ctrl_.record_open_position(strategy_id, trade_time);
     }
-    {
+    if (matched) {
         for (auto& entry : order_latency_ring_) {
             if (entry.order_ref[0] != '\0' &&
                 std::strncmp(entry.order_ref, routed_trade.order_ref, sizeof(entry.order_ref)) == 0) {
@@ -1828,7 +1919,7 @@ void TradingEngine::process_trade(const TradeInfo& trade) {
     }
     request_async_save();  // Async save, don't block hot path (异步保存, 不阻塞热路径)
 
-    auto strategies_snap = load_strategies_snapshot();
+    auto strategies_snap = matched ? load_strategies_snapshot() : nullptr;
     if (!strategies_snap) {
         last_trade_process_us_.store((std::max)(0LL, steady_us_now() - process_start_us),
                                      std::memory_order_relaxed);
@@ -2093,6 +2184,15 @@ void TradingEngine::send_order_unlocked(const OrderRequest& req, std::string& ou
     AccountContext* ctx = account_mgr_.route_order(req);
     if (!ctx) {
         LOG_INFO("runtime message");
+        return;
+    }
+
+    const bool requires_reconcile = ctx->trade_reconciliation_required.load(std::memory_order_acquire);
+    if (requires_reconcile ||
+        (req.offset == Offset::Open && ctx->trade_attribution_unresolved.load(std::memory_order_acquire))) {
+        const char* message = "account fill reconciliation required";
+        update_account_reject_state(ctx, OrderRejectReason::AccountNotReady, message);
+        set_reject("ReconciliationRequired", message);
         return;
     }
 
@@ -2449,13 +2549,20 @@ void TradingEngine::on_trade_reconnected(const std::string& account_id, int fron
         return;
     }
 
-    // Initialize
+    // Position snapshots do not identify the fills they already include.
+    // Preserve the in-process ledger, but do not auto-resume on snapshots alone.
+    {
+        std::lock_guard<std::mutex> projection(ctx->trade_projection_mtx);
+        ctx->trade_baseline_ready.store(false, std::memory_order_release);
+        ctx->trade_reconciliation_required.store(true, std::memory_order_release);
+    }
+    record_alert("重连后需核对柜台成交与持仓，账户暂不自动恢复: " + account_id);
     ctx->order_mgr.init(front_id, session_id, max_order_ref);
     {
         std::lock_guard<std::mutex> lock(snapshot_mtx_);
-        const bool any_pending = std::any_of(
-            account_mgr_.all_accounts().begin(), account_mgr_.all_accounts().end(),
-            [](const AccountContext* c) { return c->reconnect_sync_pending; });
+        const auto accounts = account_mgr_.all_accounts();
+        const bool any_pending = std::any_of(accounts.begin(), accounts.end(),
+            [](const AccountContext* c) { return c->reconnect_sync_pending.load(std::memory_order_acquire); });
         if (!any_pending) {
             was_running_before_reconnect_ = (strategy_ctrl_.get_global_state() == StrategyState::Running);
             strategy_ctrl_.set_global_state(StrategyState::Paused);
@@ -2523,7 +2630,11 @@ void TradingEngine::apply_position_snapshot(const std::string& account_id, const
         LOG_INFO("runtime message");
         return;
     }
-    ctx->position_mgr.replace_positions(positions); // Replace local positions (替换本地持仓)
+    {
+        std::lock_guard<std::mutex> projection(ctx->trade_projection_mtx);
+        ctx->position_mgr.replace_positions(positions);
+        ctx->trade_baseline_ready.store(true, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lock(snapshot_mtx_);
         ctx->position_snapshot_ready = true; // Mark position snapshot ready (标记持仓快照就绪)
@@ -3299,6 +3410,11 @@ std::vector<AccountMonitorSnapshot> TradingEngine::get_account_snapshots() const
     for (const auto* ctx : accounts) {
         AccountMonitorSnapshot snapshot;
         snapshot.account_id = ctx->account_id.empty() ? "default" : ctx->account_id;
+        snapshot.trade_reconciliation_required = ctx->trade_reconciliation_required.load(std::memory_order_acquire);
+        snapshot.trade_attribution_unresolved = ctx->trade_attribution_unresolved.load(std::memory_order_acquire);
+        snapshot.duplicate_fills = ctx->duplicate_fills.load(std::memory_order_relaxed);
+        snapshot.quarantined_fills = ctx->quarantined_fills.load(std::memory_order_relaxed);
+        snapshot.unattributed_fills = ctx->unattributed_fills.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(ctx->account_mtx);
             snapshot.account = ctx->account_info;
@@ -3480,7 +3596,8 @@ void TradingEngine::maybe_finish_reconnect_sync() {
         bool any_reconnect_transition = false; // Whether any account completed transition from syncing to done (是否有账户完成了从同步中到同步完成的转换)
         for (const auto* ctx : account_mgr_.all_accounts()) {
             if (ctx->trade_state == AccountTradeState::GatewayDown) continue;
-            if (!ctx->account_snapshot_ready || !ctx->position_snapshot_ready || !ctx->active_orders_snapshot_ready) {
+            if (ctx->trade_reconciliation_required.load(std::memory_order_acquire) ||
+                !ctx->account_snapshot_ready || !ctx->position_snapshot_ready || !ctx->active_orders_snapshot_ready) {
                 all_ready = false;
                 break;
             }
@@ -3500,6 +3617,7 @@ void TradingEngine::maybe_finish_reconnect_sync() {
         for (auto* ctx : account_mgr_.all_accounts()) {
             if (ctx->trade_state == AccountTradeState::GatewayDown) continue;
             if (ctx->reconnect_sync_pending &&
+                !ctx->trade_reconciliation_required.load(std::memory_order_acquire) &&
                 ctx->account_snapshot_ready && ctx->position_snapshot_ready && ctx->active_orders_snapshot_ready) {
                 ctx->reconnect_sync_pending = false; // Clear sync-in-progress flag (清除同步中标记)
                 set_account_trade_state(ctx, AccountTradeState::Ready);

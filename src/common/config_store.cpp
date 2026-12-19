@@ -436,6 +436,7 @@ void ConfigStore::async_insert_trade(const TradeInfo& trade) {
         case Offset::CloseYesterday: t.offset_flag = "close_yesterday"; break;
     }
     t.trade_time = non_empty_time_or_now(trade.trade_time);
+    t.trading_day = trade.trading_day;
     t.price = trade.price;
     t.volume = trade.volume;
     enqueue(std::move(t));
@@ -556,8 +557,8 @@ void ConfigStore::exec_update_order(const UpdateOrderTask& t) {
 void ConfigStore::exec_insert_trade(const InsertTradeTask& t) {
     sqlite3_stmt* stmt = nullptr;
     const char* sql = "INSERT INTO trades (trade_id, order_ref, account_id, strategy_id, "
-                      "instrument_id, exchange_id, direction, offset_flag, price, volume, trade_time) "
-                      "VALUES (?,?,?,?,?,?,?,?,?,?,?)";
+                      "instrument_id, exchange_id, direction, offset_flag, price, volume, trade_time, trading_day) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
     sqlite3_bind_text(stmt, 1, t.trade_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, t.order_ref.c_str(), -1, SQLITE_TRANSIENT);
@@ -570,7 +571,10 @@ void ConfigStore::exec_insert_trade(const InsertTradeTask& t) {
     sqlite3_bind_double(stmt, 9, t.price);
     sqlite3_bind_int(stmt, 10, t.volume);
     sqlite3_bind_text(stmt, 11, t.trade_time.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
+    sqlite3_bind_text(stmt, 12, t.trading_day.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE)
+        LOG_ERROR("SQLite trade write failed: " + std::string(sqlite3_errmsg(db_)));
     sqlite3_finalize(stmt);
 }
 
@@ -680,14 +684,15 @@ std::vector<TradeInfo> ConfigStore::query_trades(const std::string& trading_day,
 
     std::lock_guard<std::mutex> lock(read_mtx_);
     std::string sql = "SELECT trade_id, order_ref, account_id, strategy_id, instrument_id, "
-                      "exchange_id, direction, offset_flag, price, volume, trade_time FROM trades";
-    if (!trading_day.empty()) {
-        sql += " WHERE trading_day='" + trading_day + "'";
-    }
+                      "exchange_id, direction, offset_flag, price, volume, trade_time, trading_day FROM trades";
+    if (!trading_day.empty()) sql += " WHERE trading_day=?";
     sql += " ORDER BY id DESC LIMIT " + std::to_string(limit);
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return result;
+
+    if (!trading_day.empty())
+        sqlite3_bind_text(stmt, 1, trading_day.c_str(), -1, SQLITE_TRANSIENT);
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         TradeInfo t{};
@@ -710,6 +715,7 @@ std::vector<TradeInfo> ConfigStore::query_trades(const std::string& trading_day,
         t.price = sqlite3_column_double(stmt, 8);
         t.volume = sqlite3_column_int(stmt, 9);
         std::strncpy(t.trade_time, col_text(10).c_str(), sizeof(t.trade_time) - 1);
+        std::strncpy(t.trading_day, col_text(11).c_str(), sizeof(t.trading_day) - 1);
         result.push_back(t);
     }
     sqlite3_finalize(stmt);

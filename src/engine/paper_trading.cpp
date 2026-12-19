@@ -74,6 +74,12 @@ SendOrderResult PaperTradingEngine::simulate_order(const OrderRequest& req) {
         return result;
     }
 
+    const auto* account = engine_->get_account_manager().route_order(req);
+    if (!account) {
+        result.reject_reason = "NoAccount";
+        result.reject_message = "no matching account for paper fill";
+        return result;
+    }
     TickData tick = engine_->get_last_tick(req.instrument_id);
     double fill_price = req.price;
     if (tick.last_price > 0) {
@@ -98,7 +104,10 @@ SendOrderResult PaperTradingEngine::simulate_order(const OrderRequest& req) {
     OrderInfo order{};
     std::strncpy(order.instrument_id, req.instrument_id, sizeof(order.instrument_id) - 1);
     std::strncpy(order.exchange_id, req.exchange_id, sizeof(order.exchange_id) - 1);
-    std::strncpy(order.account_id, req.account_id, sizeof(order.account_id) - 1);
+    safe_copy(order.account_id, account->account_id.c_str(), sizeof(order.account_id));
+    const auto session = account->order_mgr.get_session_identity();
+    order.front_id = session.first;
+    order.session_id = session.second;
     std::strncpy(order.order_ref, ref_buf, sizeof(order.order_ref) - 1);
     std::strncpy(order.strategy_id, req.strategy_id, sizeof(order.strategy_id) - 1);
     order.direction = req.direction;
@@ -110,9 +119,11 @@ SendOrderResult PaperTradingEngine::simulate_order(const OrderRequest& req) {
     std::strncpy(order.insert_time, time_str.c_str(), sizeof(order.insert_time) - 1);
 
     TradeInfo trade{};
+    trade.simulated = true;
+    if (order.exchange_id[0] == '\0') safe_copy(order.exchange_id, "PAPER", sizeof(order.exchange_id));
     std::strncpy(trade.instrument_id, req.instrument_id, sizeof(trade.instrument_id) - 1);
-    std::strncpy(trade.exchange_id, req.exchange_id, sizeof(trade.exchange_id) - 1);
-    std::strncpy(trade.account_id, req.account_id, sizeof(trade.account_id) - 1);
+    safe_copy(trade.exchange_id, order.exchange_id, sizeof(trade.exchange_id));
+    safe_copy(trade.account_id, order.account_id, sizeof(trade.account_id));
     std::strncpy(trade.trade_id, trade_id_buf, sizeof(trade.trade_id) - 1);
     std::strncpy(trade.order_ref, ref_buf, sizeof(trade.order_ref) - 1);
     std::strncpy(trade.strategy_id, req.strategy_id, sizeof(trade.strategy_id) - 1);

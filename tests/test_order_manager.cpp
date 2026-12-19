@@ -77,7 +77,7 @@ void test_order_trade_return() {
     safe_copy(trade.order_ref, ref.c_str(), sizeof(trade.order_ref));
     safe_copy(trade.instrument_id, "rb2510", sizeof(trade.instrument_id));
     trade.volume = 2;
-    mgr.on_trade_return(trade);
+    mgr.apply_prechecked_fill_delta(trade);
 
     OrderInfo copy;
     TEST_ASSERT(mgr.get_order_copy(ref, copy));
@@ -86,7 +86,7 @@ void test_order_trade_return() {
 
     // Another trade of 3 lots (再成交 3 手)
     trade.volume = 3;
-    mgr.on_trade_return(trade);
+    mgr.apply_prechecked_fill_delta(trade);
     TEST_ASSERT(mgr.get_order_copy(ref, copy));
     TEST_ASSERT_EQ(copy.traded_volume, 5);
     TEST_ASSERT(copy.status == OrderStatus::AllTraded);
@@ -152,44 +152,33 @@ void test_order_pending_volume() {
     safe_copy(trade.order_ref, r1.order_ref, sizeof(trade.order_ref));
     safe_copy(trade.instrument_id, "rb2510", sizeof(trade.instrument_id));
     trade.volume = 4;
-    mgr.on_trade_return(trade);
+    mgr.apply_prechecked_fill_delta(trade);
 
     pending = mgr.get_pending_open_volume("rb2510", Direction::Buy);
     TEST_ASSERT_EQ(pending, 4); // (5-4)+3 = 4
 }
 
-// Test: CTP duplicate trade callback should not inflate traded_volume (CTP 重复成交回调不应导致 traded_volume 虚增)
-void test_order_trade_dedup() {
+// Broker cumulative and the unique locally seen fills are not additive.
+void test_order_cumulative_and_fill_not_additive() {
     OrderManager mgr;
     mgr.init(1, 100, 1);
-
-    auto req = make_req("rb2510", Direction::Buy, Offset::Open, 5);
-    auto order = mgr.create_order(req);
-    std::string ref(order.order_ref);
-
-    // First trade (第一次成交)
+    auto order = mgr.create_order(make_req("rb2510", Direction::Buy, Offset::Open, 5));
+    order.status = OrderStatus::PartTraded;
+    order.traded_volume = 2;
+    mgr.on_order_return(order);
     TradeInfo trade{};
-    safe_copy(trade.order_ref, ref.c_str(), sizeof(trade.order_ref));
+    safe_copy(trade.order_ref, order.order_ref, sizeof(trade.order_ref));
     safe_copy(trade.instrument_id, "rb2510", sizeof(trade.instrument_id));
-    safe_copy(trade.trade_id, "T001", sizeof(trade.trade_id));
     trade.volume = 2;
-    mgr.on_trade_return(trade);
-
+    mgr.apply_prechecked_fill_delta(trade);
     OrderInfo copy;
-    TEST_ASSERT(mgr.get_order_copy(ref, copy));
+    TEST_ASSERT(mgr.get_order_copy(order.order_ref, copy));
     TEST_ASSERT_EQ(copy.traded_volume, 2);
-
-    // Duplicate trade (same trade_id) - should be deduped (重复成交, 相同 trade_id, 应被去重)
-    mgr.on_trade_return(trade);
-    TEST_ASSERT(mgr.get_order_copy(ref, copy));
-    TEST_ASSERT_EQ(copy.traded_volume, 2); // Should not become 4 (不应变成 4)
-
-    // Different trade_id - should accumulate normally (不同 trade_id, 应正常累加)
-    safe_copy(trade.trade_id, "T002", sizeof(trade.trade_id));
-    trade.volume = 1;
-    mgr.on_trade_return(trade);
-    TEST_ASSERT(mgr.get_order_copy(ref, copy));
-    TEST_ASSERT_EQ(copy.traded_volume, 3); // 2+1 = 3
+    trade.volume = 3;
+    mgr.apply_prechecked_fill_delta(trade);
+    TEST_ASSERT(mgr.get_order_copy(order.order_ref, copy));
+    TEST_ASSERT_EQ(copy.traded_volume, 5);
+    TEST_ASSERT(copy.status == OrderStatus::AllTraded);
 }
 
 // Test: Terminal state (AllTraded/Cancelled) must not be overwritten by non-terminal state
@@ -236,12 +225,12 @@ void test_order_terminal_state_protection() {
     TEST_ASSERT(mgr.get_order_copy(ref2, copy));
     TEST_ASSERT(copy.status == OrderStatus::Cancelled); // 保持终态
 
-    // on_trade_return should also not overwrite Cancelled (on_trade_return 也不应覆盖 Cancelled)
+    // apply_prechecked_fill_delta should also not overwrite Cancelled (apply_prechecked_fill_delta 也不应覆盖 Cancelled)
     TradeInfo trade{};
     safe_copy(trade.order_ref, ref2.c_str(), sizeof(trade.order_ref));
     safe_copy(trade.instrument_id, "hc2510", sizeof(trade.instrument_id));
     trade.volume = 1;
-    mgr.on_trade_return(trade);
+    mgr.apply_prechecked_fill_delta(trade);
 
     TEST_ASSERT(mgr.get_order_copy(ref2, copy));
     TEST_ASSERT(copy.status == OrderStatus::Cancelled); // Still terminal state (仍然保持终态)

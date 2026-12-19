@@ -513,10 +513,13 @@ void CtpTradeGateway::OnRtnTrade(CThostFtdcTradeField* pTrade) {
     safe_copy(info.exchange_id, pTrade->ExchangeID, sizeof(info.exchange_id));
     safe_copy(info.trade_id, pTrade->TradeID, sizeof(info.trade_id));
     safe_copy(info.order_ref, pTrade->OrderRef, sizeof(info.order_ref));
+    safe_copy(info.trading_day, pTrade->TradingDay, sizeof(info.trading_day));
+    safe_copy(info.order_sys_id, pTrade->OrderSysID, sizeof(info.order_sys_id));
     info.price = pTrade->Price;
     info.volume = pTrade->Volume;
     safe_copy(info.trade_time, pTrade->TradeTime, sizeof(info.trade_time));
-    info.direction = (pTrade->Direction == THOST_FTDC_D_Buy) ? Direction::Buy : Direction::Sell;
+    info.direction = pTrade->Direction == THOST_FTDC_D_Buy ? Direction::Buy :
+        pTrade->Direction == THOST_FTDC_D_Sell ? Direction::Sell : static_cast<Direction>(-1);
     safe_copy(info.account_id, account_id_.c_str(), sizeof(info.account_id));
 
     switch (pTrade->OffsetFlag) {
@@ -524,7 +527,7 @@ void CtpTradeGateway::OnRtnTrade(CThostFtdcTradeField* pTrade) {
         case THOST_FTDC_OF_Close:          info.offset = Offset::Close; break;
         case THOST_FTDC_OF_CloseToday:     info.offset = Offset::CloseToday; break;
         case THOST_FTDC_OF_CloseYesterday: info.offset = Offset::CloseYesterday; break;
-        default:                           info.offset = Offset::Close; break;
+        default:                           info.offset = static_cast<Offset>(-1); break;
     }
 
     engine_->on_trade(info);

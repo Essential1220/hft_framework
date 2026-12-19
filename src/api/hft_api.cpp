@@ -385,6 +385,11 @@ char* hft_get_account_snapshots(HftEngineHandle h) {
           .kv("trade_gateway_logged_in", a.trade_gateway_logged_in)
           .kv("snapshot_ready",          a.snapshot_ready)
           .kv("trade_state",             a.trade_state)
+          .kv("trade_reconciliation_required", a.trade_reconciliation_required)
+          .kv("trade_attribution_unresolved", a.trade_attribution_unresolved)
+          .kv("duplicate_fills",         a.duplicate_fills)
+          .kv("quarantined_fills",       a.quarantined_fills)
+          .kv("unattributed_fills",      a.unattributed_fills)
           .end_object();
     }
     jb.end_array();

@@ -8,10 +8,10 @@
 
 #include "common/types.h"
 #include <unordered_map>
-#include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include <vector>
+#include <utility>
 
 namespace hft {
 
@@ -21,16 +21,23 @@ public:
     std::string allocate_order_ref();
     OrderInfo create_order(const OrderRequest& req);
     void on_order_return(const OrderInfo& order);
-    void on_trade_return(const TradeInfo& trade);
+    enum class TradeAttribution { Matched, Unmatched, Conflict };
+    // Precondition: the event consumer has already checked fill uniqueness.
+    [[nodiscard]] TradeAttribution apply_unique_trade(TradeInfo& trade);
+    // Low-level projection for prechecked synthetic/offline callers only.
+    void apply_prechecked_fill_delta(const TradeInfo& trade);
     void replace_active_orders(const std::vector<OrderInfo>& active_orders);
     void remove_order(const std::string& order_ref);
     bool get_order_copy(const std::string& order_ref, OrderInfo& out_order) const;
     bool enrich_order_info(OrderInfo& order) const;
-    bool enrich_trade_info(TradeInfo& trade) const;
     std::vector<OrderInfo> get_active_orders() const;
     int get_pending_open_volume(const char* instrument, Direction dir) const;
     int get_pending_close_volume(const char* instrument, Direction pos_dir, Offset offset) const;
 
+    std::pair<int, int> get_session_identity() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return {front_id_, session_id_};
+    }
     int get_front_id() const { return front_id_; }
     int get_session_id() const { return session_id_; }
 
@@ -71,10 +78,9 @@ private:
     // 增量 pending_open 计数器，在 mtx_ 下维护；读端 O(1) 而非 O(N)。 (增量计数器)
     std::unordered_map<PendingOpenKey, int, PendingOpenKeyHash> pending_open_by_inst_dir_;
 
-    // CTP trade deduplication: prevent THOST_TERT_QUICK replay from causing duplicate fills
-    // CTP 成交去重：防止 THOST_TERT_QUICK 重放导致重复成交 (成交去重)
-    using TradeIdKey = FixedKey<24>;
-    std::unordered_set<TradeIdKey, FixedKeyHash<24>> seen_trade_ids_;
+    // Distinguish an exchange cumulative quantity from locally seen deltas.
+    std::unordered_map<OrderRefKey, int, FixedKeyHash<16>> unique_fill_volume_;
+    TradeAttribution apply_unique_trade_impl(TradeInfo& trade, bool require_exchange_identity);
 };
 
 } // namespace hft

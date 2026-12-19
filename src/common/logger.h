@@ -55,9 +55,10 @@ public:
 
 private:
     Logger() = default;
-    ~Logger() {
-        AsyncLogger::instance().stop(); // Ensure logger is stopped on destruction (析构时确保停止日志系统)
-    }
+    // AsyncLogger owns its worker and stops it in its own destructor. In a
+    // typical init() it is constructed after this facade, so calling it from
+    // this destructor would access an already-destroyed singleton.
+    ~Logger() = default;
 
     Logger(const Logger&) = delete; // Delete copy constructor (禁用拷贝构造)
     Logger& operator=(const Logger&) = delete; // Delete assignment operator (禁用赋值操作)
